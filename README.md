@@ -1,7 +1,4 @@
-# Hotel WhatsApp booking assistant (prototype)
-
-## Try it offline
-    python test_flow.py
+# Hotel WhatsApp booking assistant
 
 ## Connect a WhatsApp test number
 1. In Meta for Developers, create a business app and add WhatsApp. Note the test number's phone number ID, a token, the app secret and the API version shown.
@@ -22,5 +19,3 @@ Staff send any message to get the menu. Guests send "book", "person" or a questi
 ## Before a real hotel uses it
 - Staff alerts fail if that staff member has not messaged in the last 24 hours. Add an approved template.
 - A failed send is only logged, with no retry.
-- No payments yet. SQLite here; move to PostgreSQL for several hotels.
-- Guest messages go to the AI service when a key is set. Tell the hotel, and agree how long data is kept.
