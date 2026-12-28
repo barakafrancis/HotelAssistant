@@ -1,21 +1,64 @@
 """WhatsApp hotel booking assistant: staff availability updates and booking requests."""
-import hashlib, hmac, json, os, sqlite3, threading
+import contextlib, hashlib, hmac, json, os, sqlite3, threading
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import PlainTextResponse
+
+app = FastAPI()  # top level, so Vercel can find it
 
 DRY = os.getenv("DRY_RUN") == "1"
-db = sqlite3.connect(os.getenv("DB_PATH", "hotel.db"), check_same_thread=False)
-db.row_factory = sqlite3.Row
+PG_URL = os.getenv("DATABASE_URL")  # Postgres when set, otherwise a local SQLite file
+if os.getenv("VERCEL") and not PG_URL:
+    raise RuntimeError("Set DATABASE_URL: Vercel does not keep SQLite files.")
 lock = threading.Lock()
-db.executescript("""
+
+SCHEMA = """
 CREATE TABLE IF NOT EXISTS hotel(id INTEGER PRIMARY KEY, name TEXT, phone_id TEXT UNIQUE, info TEXT);
 CREATE TABLE IF NOT EXISTS staff(hotel_id INT, wa TEXT, name TEXT, active INT DEFAULT 1, UNIQUE(hotel_id,wa));
 CREATE TABLE IF NOT EXISTS room(id INTEGER PRIMARY KEY, hotel_id INT, name TEXT, rate INT, total INT);
-CREATE TABLE IF NOT EXISTS inventory(room_id INT, day TEXT, left INT, closed INT DEFAULT 0, confirmed_at TEXT, PRIMARY KEY(room_id,day));
+CREATE TABLE IF NOT EXISTS inventory(room_id INT, day TEXT, rooms_left INT, closed INT DEFAULT 0, confirmed_at TEXT, PRIMARY KEY(room_id,day));
 CREATE TABLE IF NOT EXISTS booking(id INTEGER PRIMARY KEY, hotel_id INT, wa TEXT, guest TEXT, room_id INT, check_in TEXT, nights INT, qty INT, status TEXT DEFAULT 'requested');
 CREATE TABLE IF NOT EXISTS handover(hotel_id INT, wa TEXT, UNIQUE(hotel_id,wa));
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, hotel_id INT, staff TEXT, room_id INT, day TEXT, before TEXT, after TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP, undone INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS seen(msg_id TEXT PRIMARY KEY);
-""")
+"""
+
+class Database:
+    def __init__(self):
+        self.conn = None
+        if not PG_URL:
+            self.conn = sqlite3.connect(os.getenv("DB_PATH", "hotel.db"), check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+
+    def execute(self, sql, args=()):
+        return self.conn.execute(sql.replace("?", "%s") if PG_URL else sql, args)
+
+    @contextlib.contextmanager
+    def transaction(self):
+        if not PG_URL:
+            with self.conn:
+                yield
+            return
+        import psycopg
+        from psycopg.rows import dict_row
+        with psycopg.connect(PG_URL, row_factory=dict_row, prepare_threshold=None) as conn:
+            self.conn = conn
+            yield
+
+db = Database()
+
+def setup():
+    with db.transaction():
+        for statement in SCHEMA.split(";"):
+            if PG_URL:
+                statement = statement.replace("id INTEGER PRIMARY KEY", "id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY")
+            if statement.strip():
+                db.execute(statement)
+
+setup()
 
 def q(sql, *args):
     return db.execute(sql, args).fetchall()
@@ -53,22 +96,23 @@ def days_from(start, n):
     return [(date.fromisoformat(start) + timedelta(i)).isoformat() for i in range(n)]
 
 def state(room, day):
-    row = one("SELECT left, closed FROM inventory WHERE room_id=? AND day=?", room["id"], day)
-    return {"left": row["left"], "closed": row["closed"]} if row else {"left": room["total"], "closed": 0}
+    row = one("SELECT rooms_left, closed FROM inventory WHERE room_id=? AND day=?", room["id"], day)
+    return {"left": row["rooms_left"], "closed": row["closed"]} if row else {"left": room["total"], "closed": 0}
 
 def label(s):
     return "closed" if s["closed"] else f"{s['left']} left"
 
 def put(room_id, day, s):
-    db.execute("INSERT OR REPLACE INTO inventory VALUES(?,?,?,?,?)",
+    db.execute("INSERT INTO inventory VALUES(?,?,?,?,?) ON CONFLICT(room_id,day) DO UPDATE SET "
+               "rooms_left=excluded.rooms_left, closed=excluded.closed, confirmed_at=excluded.confirmed_at",
                (room_id, day, s["left"], s["closed"], datetime.now(timezone.utc).isoformat()))
 
 def available(room, start, nights, qty):
     return all(not (s := state(room, d))["closed"] and s["left"] >= qty for d in days_from(start, nights))
 
 def next_days(n=7):
-    # Server date; run the server with TZ set to the hotel's time zone.
-    return [(date.today() + timedelta(i)).isoformat() for i in range(n)]
+    today = datetime.now(ZoneInfo(os.getenv("HOTEL_TZ", "Africa/Nairobi"))).date()
+    return [(today + timedelta(i)).isoformat() for i in range(n)]
 
 def pretty(day):
     return date.fromisoformat(day).strftime("%a %d %b")
@@ -125,8 +169,8 @@ def staff_flow(out, hotel, wa, msg, reply):
                     [(f"s|save|{room['id']}|{day}|{value}", "Confirm"), ("s|rooms", "Cancel")])
     if step == "save":
         put(room["id"], day, new)
-        audit_id = db.execute("INSERT INTO audit(hotel_id,staff,room_id,day,before,after) VALUES(?,?,?,?,?,?)",
-                              (hid, wa, room["id"], day, json.dumps(current), json.dumps(new))).lastrowid
+        audit_id = db.execute("INSERT INTO audit(hotel_id,staff,room_id,day,before,after) VALUES(?,?,?,?,?,?) RETURNING id",
+                              (hid, wa, room["id"], day, json.dumps(current), json.dumps(new))).fetchone()["id"]
         return menu(out, wa, "Saved.", [(f"s|undo|{audit_id}", "Undo"), ("s|rooms", "Update another")])
 
 def decide(out, hotel, wa, step, booking_id):
@@ -170,7 +214,7 @@ def guest_flow(out, hotel, wa, name, msg, reply):
     if one("SELECT 1 FROM handover WHERE hotel_id=? AND wa=?", hid, wa):
         return notify_staff(out, hid, f"Guest {wa}: {msg}")
     if "person" in msg.lower():
-        db.execute("INSERT OR IGNORE INTO handover VALUES(?,?)", (hid, wa))
+        db.execute("INSERT INTO handover VALUES(?,?) ON CONFLICT DO NOTHING", (hid, wa))
         notify_staff(out, hid, f"{name} ({wa}) wants a person.\nreply {wa} <message>\ndone {wa}")
         return text(out, wa, "I have asked reception to help you.")
     if not parts or parts[0] != "g":
@@ -198,8 +242,8 @@ def guest_flow(out, hotel, wa, name, msg, reply):
         return text(out, wa, "That room is no longer available. Type 'book' to start again.")
     if one("SELECT 1 FROM booking WHERE hotel_id=? AND wa=? AND room_id=? AND check_in=? AND status='requested'", hid, wa, room["id"], start):
         return text(out, wa, "Reception already has your request.")
-    bid = db.execute("INSERT INTO booking(hotel_id,wa,guest,room_id,check_in,nights,qty) VALUES(?,?,?,?,?,?,?)",
-                     (hid, wa, name, room["id"], start, nights, qty)).lastrowid
+    bid = db.execute("INSERT INTO booking(hotel_id,wa,guest,room_id,check_in,nights,qty) VALUES(?,?,?,?,?,?,?) RETURNING id",
+                     (hid, wa, name, room["id"], start, nights, qty)).fetchone()["id"]
     notify_staff(out, hid, f"Request {bid}: {name} ({wa}), {qty} × {room['name']}, {pretty(start)}, {nights} night(s).",
                  [(f"s|accept|{bid}", "Accept"), (f"s|decline|{bid}", "Decline")])
     text(out, wa, "Request sent. Reception will confirm shortly.")
@@ -207,9 +251,13 @@ def guest_flow(out, hotel, wa, name, msg, reply):
 # ---------- webhook ----------
 def handle(phone_id, msg, name="Guest"):
     out = []
-    with lock, db:  # one transaction; rolls back on error
+    with lock, db.transaction():  # rolls back on error
         hotel = one("SELECT * FROM hotel WHERE phone_id=?", phone_id)
-        if not hotel or not db.execute("INSERT OR IGNORE INTO seen VALUES(?)", (msg["id"],)).rowcount:
+        if not hotel:
+            return []
+        if PG_URL:  # one message at a time per hotel, across all server instances
+            db.execute("SELECT pg_advisory_xact_lock(?)", (hotel["id"],))
+        if not db.execute("INSERT INTO seen VALUES(?) ON CONFLICT DO NOTHING", (msg["id"],)).rowcount:
             return []
         inter = msg.get("interactive", {})
         reply = (inter.get("button_reply") or inter.get("list_reply") or {}).get("id", "")
@@ -229,30 +277,22 @@ def signed(body, header):
         return False
     return hmac.compare_digest("sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest(), header or "")
 
-try:
-    from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
-    from fastapi.responses import PlainTextResponse
-except ImportError:
-    app = None
-else:
-    app = FastAPI()
+@app.get("/webhook")
+def verify(request: Request):
+    p = request.query_params
+    if os.getenv("VERIFY_TOKEN") and p.get("hub.verify_token") == os.getenv("VERIFY_TOKEN"):
+        return PlainTextResponse(p.get("hub.challenge", ""))
+    raise HTTPException(403)
 
-    @app.get("/webhook")
-    def verify(request: Request):
-        p = request.query_params
-        if os.getenv("VERIFY_TOKEN") and p.get("hub.verify_token") == os.getenv("VERIFY_TOKEN"):
-            return PlainTextResponse(p.get("hub.challenge", ""))
+@app.post("/webhook")
+async def webhook(request: Request):
+    raw = await request.body()
+    if not signed(raw, request.headers.get("x-hub-signature-256")):
         raise HTTPException(403)
-
-    @app.post("/webhook")
-    async def webhook(request: Request, tasks: BackgroundTasks):
-        raw = await request.body()
-        if not signed(raw, request.headers.get("x-hub-signature-256")):
-            raise HTTPException(403)
-        for entry in json.loads(raw).get("entry", []):
-            for change in entry.get("changes", []):
-                v = change.get("value", {})
-                names = {c["wa_id"]: c["profile"]["name"] for c in v.get("contacts", []) if "profile" in c}
-                for m in v.get("messages", []):
-                    tasks.add_task(handle, v["metadata"]["phone_number_id"], m, names.get(m["from"], "Guest"))
-        return {"ok": True}
+    for entry in json.loads(raw).get("entry", []):
+        for change in entry.get("changes", []):
+            v = change.get("value", {})
+            names = {c["wa_id"]: c["profile"]["name"] for c in v.get("contacts", []) if "profile" in c}
+            for m in v.get("messages", []):
+                await run_in_threadpool(handle, v["metadata"]["phone_number_id"], m, names.get(m["from"], "Guest"))
+    return {"ok": True}
